@@ -1,33 +1,48 @@
 #include "ofApp.h"
 #include "imgui_internal.h"   // ImGui::DockBuilder*
 
+namespace {
+
+const char* hitPartName(ImVectorEditor::HitPart part) {
+    switch (part) {
+        case ImVectorEditor::HitPart::Anchor:    return "Anchor";
+        case ImVectorEditor::HitPart::HandleIn:  return "HandleIn";
+        case ImVectorEditor::HitPart::HandleOut: return "HandleOut";
+        case ImVectorEditor::HitPart::Segment:   return "Segment";
+        default:                                 return "None";
+    }
+}
+
+bool styleColor(const char* label, ImU32& color) {
+    ImVec4 v = ImGui::ColorConvertU32ToFloat4(color);
+    if (!ImGui::ColorEdit4(label, &v.x,
+                           ImGuiColorEditFlags_AlphaBar
+                           | ImGuiColorEditFlags_NoInputs))
+        return false;
+    color = ImGui::ColorConvertFloat4ToU32(v);
+    return true;
+}
+
+} // namespace
+
 // ---------------------------------------------------------------------------
 // toOfPath
 //
 // Converts the editor's path from local coordinates to screen coordinates
 // using the same formula the editor uses internally:
 //   screen = canvasOrigin_ + transform.LocalToCanvas(localPt)
-//
-// canvasOrigin_ is the content-area top-left of the Canvas panel, captured
-// each frame just before the panel is built. Handles are relative offsets
-// from their anchor position.
 // ---------------------------------------------------------------------------
 ofPath ofApp::toOfPath() const {
     ofPath ofp;
-    const auto& anchors = path_.anchors;
-    if (anchors.empty()) return ofp;
+    if (path_.empty()) return ofp;
 
     auto toScreen = [&](ImVec2 local) -> glm::vec2 {
         ImVec2 c = editorConfig_.transform.LocalToCanvas(local);
         return { canvasOrigin_.x + c.x, canvasOrigin_.y + c.y };
     };
 
-    const auto p0 = toScreen(anchors[0].position);
-    ofp.moveTo(p0.x, p0.y);
-
     auto segmentTo = [&](const ImVectorEditor::Anchor& prev,
                          const ImVectorEditor::Anchor& curr) {
-        // handles are stored as offsets from anchor position
         ImVec2 cp1 = prev.hasHandleOut
             ? ImVec2(prev.position.x + prev.handleOut.x, prev.position.y + prev.handleOut.y)
             : prev.position;
@@ -41,42 +56,36 @@ ofPath ofApp::toOfPath() const {
         ofp.bezierTo(c1.x, c1.y, c2.x, c2.y, p.x, p.y);
     };
 
-    for (size_t i = 1; i < anchors.size(); ++i)
-        segmentTo(anchors[i - 1], anchors[i]);
-
-    if (path_.closed && anchors.size() > 1) {
-        segmentTo(anchors.back(), anchors[0]);
-        ofp.close();
+    for (const auto& contour : path_.contours) {
+        if (contour.anchors.empty()) continue;
+        const auto p0 = toScreen(contour.anchors[0].position);
+        ofp.moveTo(p0.x, p0.y);
+        for (size_t i = 1; i < contour.anchors.size(); ++i)
+            segmentTo(contour.anchors[i - 1], contour.anchors[i]);
+        if (contour.closed && contour.anchors.size() > 1) {
+            segmentTo(contour.anchors.back(), contour.anchors[0]);
+            ofp.close();
+        }
     }
     return ofp;
 }
 
-// ---------------------------------------------------------------------------
-// handleCanvasInput
-//
-// Called inside the ImGui frame while the Canvas window is open, so ImGui's
-// mouse state is current. Viewport::isHovered() gates everything: input is
-// ignored whenever an ImGui window (including the Editor panel) is under
-// the cursor.
-//
-// Scroll  – zoom toward mouse position (zoom centred on the world point under
-//           the mouse so the view doesn't jump).
-// Middle  – drag to pan.
-// ---------------------------------------------------------------------------
 void ofApp::handleCanvasInput() {
-    if (!vp_.isHovered()) return;
+    // Called inside the Canvas window. The editor overlay is an item in this
+    // window, so gate on window hover (not io.WantCaptureMouse) and allow the
+    // overlay item to be hovered/active while panning or zooming.
+    if (!ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))
+        return;
 
     ImGuiIO& io = ImGui::GetIO();
 
-    // Scroll-to-zoom: keep the world point under the mouse stationary.
     if (io.MouseWheel != 0.f) {
         const float factor  = 1.f + io.MouseWheel * 0.12f;
         const float newZoom = std::max(0.05f,
                               std::min(20.f, editorConfig_.transform.zoom * factor));
 
-        // Mouse relative to the canvas content origin.
-        const float mx = vp_.getScreenMouse().x - canvasOrigin_.x;
-        const float my = vp_.getScreenMouse().y - canvasOrigin_.y;
+        const float mx = io.MousePos.x - canvasOrigin_.x;
+        const float my = io.MousePos.y - canvasOrigin_.y;
         const float zr = newZoom / editorConfig_.transform.zoom;
 
         editorConfig_.transform.pan.x = mx - zr * (mx - editorConfig_.transform.pan.x);
@@ -84,24 +93,19 @@ void ofApp::handleCanvasInput() {
         editorConfig_.transform.zoom  = newZoom;
     }
 
-    // Middle-drag to pan.
     if (ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
         editorConfig_.transform.pan.x += io.MouseDelta.x;
         editorConfig_.transform.pan.y += io.MouseDelta.y;
     }
 }
 
-// ---------------------------------------------------------------------------
-
 void ofApp::setup() {
-    gui_.setup(nullptr, false);   // manual draw — we control the layer order
+    gui_.setup(nullptr, false);
     ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_DockingEnable;
 
-    // Initial transform: pan places local (0,0) at a comfortable offset within
-    // whichever canvas is rendering (both Canvas panel and Editor widget share
-    // this transform, so (80,80) means "80px from the respective top-left").
     editorConfig_.transform.pan  = ImVec2(80.f, 80.f);
     editorConfig_.transform.zoom = 1.f;
+    editorConfig_.tool           = ImVectorEditor::Tool::DirectSelect;
 
     seedPath();
 }
@@ -109,9 +113,32 @@ void ofApp::setup() {
 void ofApp::draw() {
     ofBackground(22, 22, 30);
 
+    // Native ofPath stroke drawn BEFORE the GUI so ImGui windows, popups and
+    // colour pickers always stay on top. Uses last frame's canvas rect and
+    // transform (one frame of lag is imperceptible); the transparent Canvas
+    // window and editor overlay let it show through.
+    if (!path_.empty() && canvasRect_.width > 0.f && canvasRect_.height > 0.f) {
+        const int winH = ofGetHeight();
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(
+            static_cast<GLint>(canvasRect_.x),
+            static_cast<GLint>(winH - canvasRect_.y - canvasRect_.height),
+            static_cast<GLsizei>(canvasRect_.width),
+            static_cast<GLsizei>(canvasRect_.height)
+        );
+
+        ofPath ofp = toOfPath();
+        ofp.setFilled(false);
+        ofp.setStrokeColor(ofFloatColor(strokeColor_.r, strokeColor_.g,
+                                        strokeColor_.b, 0.85f));
+        ofp.setStrokeWidth(strokeWidth_);
+        ofp.draw();
+
+        glDisable(GL_SCISSOR_TEST);
+    }
+
     gui_.begin();
 
-    // --- Full-window dockspace ------------------------------------------------
     ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);
@@ -139,125 +166,253 @@ void ofApp::draw() {
 
         ImGuiID mainId = dsId;
         ImGuiID rightId = ImGui::DockBuilderSplitNode(mainId, ImGuiDir_Right,
-                                                      0.35f, nullptr, &mainId);
+                                                      0.38f, nullptr, &mainId);
         ImGui::DockBuilderDockWindow("Canvas", mainId);
         ImGui::DockBuilderDockWindow("Editor", rightId);
         ImGui::DockBuilderFinish(dsId);
     }
     ImGui::End();
 
-    // --- Canvas panel (left) --------------------------------------------------
-    // Transparent background so the OF scene shows through. The panel itself
-    // carries no content; its purpose is to give Viewport a rect to monitor
-    // and to provide canvasOrigin_ for toOfPath().
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.f, 0.f, 0.f, 0.f));
     ImGui::Begin("Canvas");
     ImGui::PopStyleColor();
 
-    // Content area origin — used by toOfPath() and zoom centring.
-    // GetCursorScreenPos() skips the title bar / padding.
     canvasOrigin_ = ImGui::GetCursorScreenPos();
     const ImVec2 contentSize = ImGui::GetContentRegionAvail();
     canvasRect_ = ofRectangle(canvasOrigin_.x, canvasOrigin_.y,
                               contentSize.x,   contentSize.y);
 
-    vp_.update(canvasRect_);   // no camera → screen coords == world coords
+    // Transparent editor overlay — edit directly over the native OF stroke.
+    // Shares path + transform with the Editor panel; own selection state.
+    {
+        ImVectorEditor::Config cfg = editorConfig_;
+        cfg.canvasSize = contentSize;
+        cfg.style.backgroundColor = IM_COL32(0, 0, 0, 0);
+        ImGui::SetCursorScreenPos(canvasOrigin_);
+        canvasEditor_.Draw("##canvas_editor", path_, cfg);
+    }
+
     handleCanvasInput();
 
     ImGui::End();
 
-    // --- Editor panel (right) -------------------------------------------------
+    drawEditorPanel();
+
+    gui_.end();
+    gui_.draw();
+}
+
+void ofApp::drawEditorPanel() {
     ImGui::Begin("Editor");
 
+    // ---- Tools --------------------------------------------------------------
+    if (ImGui::RadioButton("Direct Select",
+                           editorConfig_.tool == ImVectorEditor::Tool::DirectSelect))
+        editorConfig_.tool = ImVectorEditor::Tool::DirectSelect;
+    ImGui::SameLine();
     if (ImGui::RadioButton("Pen",    editorConfig_.tool == ImVectorEditor::Tool::Pen))
         editorConfig_.tool = ImVectorEditor::Tool::Pen;
-    ImGui::SameLine();
-    if (ImGui::RadioButton("Select", editorConfig_.tool == ImVectorEditor::Tool::Select))
-        editorConfig_.tool = ImVectorEditor::Tool::Select;
     ImGui::SameLine();
     if (ImGui::Button("Reset")) {
         seedPath();
         editor_.ClearSelection();
-        editorConfig_.tool = ImVectorEditor::Tool::Select;
+        canvasEditor_.ClearSelection();
+        editorConfig_.tool = ImVectorEditor::Tool::DirectSelect;
     }
     ImGui::SameLine();
     if (ImGui::Button("Clear")) {
         path_.clear();
         editor_.ClearSelection();
+        canvasEditor_.ClearSelection();
         editorConfig_.tool = ImVectorEditor::Tool::Pen;
     }
 
-    ImGui::SeparatorText("OF Stroke");
-    ImGui::ColorEdit3("Color", &strokeColor_.r);
-    ImGui::SliderFloat("Width", &strokeWidth_, 0.5f, 10.f, "%.1f");
-    ImGui::Checkbox("Grid", &editorConfig_.showGrid);
-
-    ImGui::SeparatorText("Path");
-    ImGui::Text("Anchors: %d   Closed: %s",
-                (int)path_.anchors.size(), path_.closed ? "yes" : "no");
-    for (int i = 0; i < (int)path_.anchors.size(); ++i) {
-        const auto& a = path_.anchors[i];
-        ImGui::Text("[%d]  (%.0f, %.0f)", i, a.position.x, a.position.y);
-        if (a.hasHandleIn)  ImGui::Text("      in  (%.0f, %.0f)", a.handleIn.x,  a.handleIn.y);
-        if (a.hasHandleOut) ImGui::Text("      out (%.0f, %.0f)", a.handleOut.x, a.handleOut.y);
+    // ---- View & snap ----------------------------------------------------------
+    if (ImGui::CollapsingHeader("View & Snap", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Checkbox("Grid", &editorConfig_.showGrid);
+        ImGui::SameLine();
+        ImGui::Checkbox("Snap to grid", &editorConfig_.snapToGrid);
+        ImGui::DragFloat("Grid step", &editorConfig_.style.gridStep,
+                         1.f, 4.f, 256.f, "%.0f px");
+        ImGui::DragFloat("Snap step", &editorConfig_.snapStep,
+                         1.f, 0.f, 256.f, "%.0f px (0 = grid)");
+        ImGui::Checkbox("Shift constrains", &editorConfig_.constrainWithShift);
+        ImGui::SameLine();
+        ImGui::Checkbox("Read-only", &editorConfig_.readOnly);
+        ImGui::TextDisabled("Ctrl inverts snap while dragging.");
     }
 
+    // ---- Object transform (host-owned; composes with pan/zoom) ----------------
+    if (ImGui::CollapsingHeader("Object Transform")) {
+        auto& t = editorConfig_.transform;
+        ImGui::DragFloat2("Translate", &t.objectTranslation.x, 1.f);
+        if (ImGui::DragFloat("Rotate", &objectRotDeg_, 0.5f, -360.f, 360.f, "%.1f deg"))
+            t.objectRotationRadians = glm::radians(objectRotDeg_);
+        if (ImGui::DragFloat2("Scale", &t.objectScale.x, 0.01f, 0.05f, 10.f, "%.2f")
+            && uniformScale_) {
+            t.objectScale.y = t.objectScale.x;
+        }
+        ImGui::SameLine();
+        ImGui::Checkbox("Uniform", &uniformScale_);
+        if (ImGui::Button("Reset transform")) {
+            t.objectTranslation     = ImVec2(0.f, 0.f);
+            t.objectRotationRadians = 0.f;
+            t.objectScale           = ImVec2(1.f, 1.f);
+            objectRotDeg_           = 0.f;
+        }
+        ImGui::TextDisabled("Pan %.0f / %.0f   Zoom %.2f",
+                            t.pan.x, t.pan.y, t.zoom);
+    }
+
+    // ---- Style ----------------------------------------------------------------
+    if (ImGui::CollapsingHeader("Style")) {
+        auto& s = editorConfig_.style;
+
+        ImGui::SeparatorText("Colours");
+        styleColor("Background",      s.backgroundColor);
+        styleColor("Grid",            s.gridColor);
+        styleColor("Path",            s.pathColor);
+        styleColor("Preview",         s.previewColor);
+        styleColor("Anchor",          s.anchorColor);
+        styleColor("Anchor selected", s.anchorSelectedColor);
+        styleColor("Handle",          s.handleColor);
+        styleColor("Handle line",     s.handleLineColor);
+        styleColor("Close target",    s.closeTargetColor);
+        styleColor("Insert target",   s.insertTargetColor);
+        styleColor("Delete target",   s.deleteTargetColor);
+        styleColor("Contour start",   s.contourStartColor);
+        styleColor("Direction arrow", s.contourDirColor);
+        styleColor("Marquee fill",    s.marqueeFillColor);
+        styleColor("Marquee stroke",  s.marqueeStrokeColor);
+
+        ImGui::SeparatorText("Point Shapes");
+        auto shapeCombo = [](const char* label, ImVectorEditor::MarkerShape& shape) {
+            static const char* names[] = { "Circle", "Square", "Diamond", "Triangle" };
+            int idx = (int)shape;
+            if (ImGui::Combo(label, &idx, names, IM_ARRAYSIZE(names)))
+                shape = (ImVectorEditor::MarkerShape)idx;
+        };
+        shapeCombo("Smooth anchor",  s.smoothAnchorShape);
+        shapeCombo("Corner anchor",  s.cornerAnchorShape);
+        shapeCombo("Tangent anchor", s.tangentAnchorShape);
+        shapeCombo("Free anchor",    s.freeAnchorShape);
+        shapeCombo("Handle",         s.handleShape);
+        ImGui::TextDisabled("Picked per anchor from its handle state\n"
+                            "(RoboFont-style point types).");
+
+        ImGui::SeparatorText("Metrics");
+        ImGui::SliderFloat("Path thickness",   &s.pathThickness,       0.5f, 8.f,  "%.1f");
+        ImGui::SliderFloat("Handle line",      &s.handleLineThickness, 0.5f, 4.f,  "%.1f");
+        ImGui::SliderFloat("Anchor radius",    &s.anchorRadius,        2.f,  12.f, "%.1f");
+        ImGui::SliderFloat("Handle radius",    &s.handleRadius,        2.f,  10.f, "%.1f");
+        ImGui::SliderFloat("Hit radius",       &s.hitRadius,           4.f,  24.f, "%.1f");
+
+        if (ImGui::Button("Reset style")) {
+            const float gridStep = s.gridStep;   // keep the View & Snap setting
+            s = ImVectorEditor::Style{};
+            s.gridStep = gridStep;
+        }
+    }
+
+    // ---- OF stroke (Canvas panel render) ---------------------------------------
+    if (ImGui::CollapsingHeader("OF Stroke")) {
+        ImGui::ColorEdit3("Colour", &strokeColor_.r);
+        ImGui::SliderFloat("Width", &strokeWidth_, 0.5f, 10.f, "%.1f");
+        ImGui::TextDisabled("Drawn as a native ofPath in the Canvas panel.");
+    }
+
+    // ---- Selection & path inspector ---------------------------------------------
+    if (ImGui::CollapsingHeader("Selection & Path")) {
+        ImGui::Text("Panel : contour %d  anchor %d  (%s)  marquee %d",
+                    editor_.GetSelectedContour(),
+                    editor_.GetSelectedAnchor(),
+                    hitPartName(editor_.GetSelectedPart()),
+                    (int)editor_.GetSelectedAnchors().size());
+        ImGui::Text("Canvas: contour %d  anchor %d  (%s)  marquee %d",
+                    canvasEditor_.GetSelectedContour(),
+                    canvasEditor_.GetSelectedAnchor(),
+                    hitPartName(canvasEditor_.GetSelectedPart()),
+                    (int)canvasEditor_.GetSelectedAnchors().size());
+        ImGui::Text("hovered %d  active %d  mouse %d  keys %d",
+                    lastResult_.hovered, lastResult_.active,
+                    lastResult_.wantsMouseCapture, lastResult_.wantsKeyboardCapture);
+        ImGui::Separator();
+        ImGui::Text("Contours: %d   Anchors: %d",
+                    (int)path_.contours.size(), (int)path_.totalAnchorCount());
+        for (int ci = 0; ci < (int)path_.contours.size(); ++ci) {
+            const auto& contour = path_.contours[(size_t)ci];
+            ImGui::Text("Contour %d — %d anchors, %s", ci + 1,
+                        (int)contour.anchors.size(),
+                        contour.closed ? "closed" : "open");
+        }
+    }
+
+    // ---- Shortcuts ----------------------------------------------------------------
+    if (ImGui::CollapsingHeader("Shortcuts")) {
+        ImGui::BulletText("Pen: click corners, click-drag curves; click first\n"
+                          "anchor to close; Enter finishes; N starts a contour.");
+        ImGui::BulletText("Select: drag anchors/handles; drag empty canvas to\n"
+                          "marquee-select; Shift adds; Delete removes selection.");
+        ImGui::BulletText("Double-click anchor: Corner > Smooth > Free.");
+        ImGui::BulletText("Right-click: Reverse / Set Start / Break contour.");
+        ImGui::BulletText("Space repositions while placing; Alt breaks handles;\n"
+                          "Shift constrains; Ctrl inverts grid snap.");
+    }
+
+    // ---- Editor canvas (fills the rest of the panel) ---------------------------
     ImGui::SeparatorText("Edit");
-    editorConfig_.canvasSize.x = ImGui::GetContentRegionAvail().x;
-    editorConfig_.canvasSize.y = ImGui::GetContentRegionAvail().y;
-    editor_.Draw("##editor", path_, editorConfig_);
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    editorConfig_.canvasSize.x = avail.x;
+    editorConfig_.canvasSize.y = std::max(240.f, avail.y);
+    lastResult_ = editor_.Draw("##editor", path_, editorConfig_);
 
     ImGui::End();
-
-    gui_.end();
-    gui_.draw();   // ImGui renders — Canvas panel is now on screen (transparent)
-
-    // --- Draw ofPath clipped to the Canvas content area ----------------------
-    // Rendered AFTER gui_.draw() so it sits on top of the transparent Canvas
-    // panel but underneath nothing (it's the final layer).
-    // glScissor prevents the stroke from bleeding into the Editor panel.
-    if (!path_.anchors.empty()) {
-        const int winH = ofGetHeight();
-        glEnable(GL_SCISSOR_TEST);
-        glScissor(
-            static_cast<GLint>(canvasRect_.x),
-            static_cast<GLint>(winH - canvasRect_.y - canvasRect_.height),
-            static_cast<GLsizei>(canvasRect_.width),
-            static_cast<GLsizei>(canvasRect_.height)
-        );
-
-        ofPath ofp = toOfPath();
-        ofp.setFilled(false);
-        ofp.setStrokeColor(ofFloatColor(strokeColor_.r, strokeColor_.g,
-                                        strokeColor_.b, 0.85f));
-        ofp.setStrokeWidth(strokeWidth_);
-        ofp.draw();
-
-        glDisable(GL_SCISSOR_TEST);
-    }
 }
-
-// ---------------------------------------------------------------------------
 
 void ofApp::seedPath() {
     path_.clear();
 
-    ImVectorEditor::Anchor a;
-    a.position     = { 0.f, 0.f };
-    a.handleOut    = { 70.f, -90.f };
-    a.hasHandleOut = true;
+    // Contour 1 — open S-curve with mixed handle modes.
+    {
+        ImVectorEditor::Anchor a;
+        a.position     = { 0.f, 0.f };
+        a.handleOut    = { 70.f, -90.f };
+        a.hasHandleOut = true;
 
-    ImVectorEditor::Anchor b;
-    b.position     = { 180.f, 0.f };
-    b.handleIn     = { -70.f, -90.f };
-    b.handleOut    = {  60.f,  90.f };
-    b.hasHandleIn  = b.hasHandleOut = true;
-    b.handleMode   = ImVectorEditor::HandleMode::Free;
+        ImVectorEditor::Anchor b;
+        b.position     = { 180.f, 0.f };
+        b.handleIn     = { -70.f, -90.f };
+        b.handleOut    = {  60.f,  90.f };
+        b.hasHandleIn  = b.hasHandleOut = true;
+        b.handleMode   = ImVectorEditor::HandleMode::Free;
 
-    ImVectorEditor::Anchor c;
-    c.position    = { 320.f, 120.f };
-    c.handleIn    = { -60.f, 90.f };
-    c.hasHandleIn = true;
+        ImVectorEditor::Anchor c;
+        c.position    = { 320.f, 120.f };
+        c.handleIn    = { -60.f, 90.f };
+        c.hasHandleIn = true;
 
-    path_.anchors = { a, b, c };
+        ImVectorEditor::Contour contour;
+        contour.anchors = { a, b, c };
+        path_.contours.push_back(contour);
+    }
+
+    // Contour 2 — closed diamond (corner anchors), shows start point + direction
+    // and gives the marquee something to grab.
+    {
+        ImVectorEditor::Contour contour;
+        contour.closed = true;
+        const ImVec2 centre(120.f, 240.f);
+        const ImVec2 pts[4] = {
+            { centre.x,        centre.y - 60.f },
+            { centre.x + 60.f, centre.y        },
+            { centre.x,        centre.y + 60.f },
+            { centre.x - 60.f, centre.y        },
+        };
+        for (const ImVec2& p : pts) {
+            ImVectorEditor::Anchor a;
+            a.position = p;
+            contour.anchors.push_back(a);
+        }
+        path_.contours.push_back(contour);
+    }
 }

@@ -1,26 +1,30 @@
-# ofxImGuiVectorEditor
+# ofxVectorEditor
 
-`ofxImGuiVectorEditor` packages a small, generic `ImVectorEditor` path editor
+![preview](example-basic/preview.png)
+
+`ofxVectorEditor` packages a small, generic `ImVectorEditor` path editor
 widget for openFrameworks projects. The core widget follows the ImPlot /
 ImNodes / ImGuizmo style: reusable immediate-mode types live in the
-`ImVectorEditor` namespace, while the addon provides OF packaging and examples.
+`ImVectorEditor` namespace.
 
-- Pen tool: click to place corners, click-drag to create mirrored handles.
-  The editor does not draw a passive rubber-band line; only click-dragged
-  curve creation is previewed.
-- Close path: click the first anchor after at least three anchors.
-- Finish/cancel: press Enter to commit an open path, Escape to cancel while
-  drawing. A closed path is treated as complete; the next Pen click starts a
-  new path in the same document.
-- Direct edit: switch to Select and drag anchors or handles.
-- Host transforms: compose canvas pan/zoom with object translation, rotation,
-  and scale through `Config::transform`.
+Two layers, one addon:
+
+- **`ImGuiVectorEditor.h/.cpp`** — the pure ImGui widget. No hard OF
+  dependency: drop the two files into any ImGui project. Inside an OF project
+  it automatically gains `ofPath` conversion (`Path::loadOfPath` /
+  `Path::toOfPath`, arcs imported as cubics).
+- **`ofxVectorEditor.h/.cpp`** — the OF conveniences: `PathEditor`
+  (bind an `ofPath`, edit it in a self-contained pan/zoom/ruler panel),
+  `PathDocument` (ofPath layers + ImGui layers panel), and header-only SVG
+  import (`ofxVectorEditorSvg.h`, needs ofxSvg).
+
+Everything is instantiable — plain classes, no singletons or global state.
 
 ## Basic Use
 
 ```cpp
 #include "ofxImGui.h"
-#include "ofxImGuiVectorEditor.h"
+#include "ofxVectorEditor.h"
 
 ofxImGui::Gui gui;
 ImVectorEditor::Editor editor;
@@ -44,6 +48,34 @@ void ofApp::draw() {
 }
 ```
 
+## ofPath-First Use
+
+```cpp
+#include "ofxVectorEditor.h"
+
+ofPath myPath;                          // your existing ofPath
+ImVectorEditor::PathEditor pathEditor;
+
+void ofApp::setup() {
+    pathEditor.bind(myPath);            // edits write back automatically
+}
+
+void ofApp::draw() {
+    myPath.draw();                      // native rendering, always current
+
+    gui.begin();
+    ImGui::Begin("Editor");
+    pathEditor.draw("##editor");        // pan: middle-drag, zoom: wheel
+    ImGui::End();
+    gui.end();
+}
+```
+
+Any `ofPath` imports: lines and cubics map 1:1, quads are promoted to cubics,
+arcs are approximated with cubic segments. `PathDocument` adds ordered layers
+(visibility, lock, color, rename, drag-reorder) with `drawImGuiPanel()`, and
+`ofxVectorEditorSvg.h` loads each SVG path into a layer.
+
 ## Coordinate Model
 
 Path anchors are stored in local path space. `Config::transform` maps that local
@@ -55,8 +87,7 @@ space into the ImGui canvas:
 4. Apply canvas `zoom`.
 5. Apply canvas `pan`.
 
-This split is intentional: object transforms belong to the host application,
-while anchor and handle edits belong to the vector editor.
+> Object transforms belong to the host application, while anchor and handle edits belong to the vector editor.
 
 ## ImGuizmo Compatibility
 
@@ -71,25 +102,3 @@ if (!editor.WantsMouseCapture()) {
     // Safe for the host to route mouse input to ImGuizmo.
 }
 ```
-
-Recommended host behavior:
-
-- Let ImGuizmo translate, rotate, and scale the object.
-- Let `ofxImGuiVectorEditor` edit local path anchors and handles.
-- Do not run object gizmo manipulation for the same pointer event when
-  `WantsMouseCapture()` is true.
-- Treat `WantsKeyboardCapture()` as a signal that Enter, Escape, Backspace, and
-  Delete are currently meaningful to the vector editor.
-
-## Example
-
-Run `example-basic` to test the generic widget API. It demonstrates pen drawing,
-direct anchor/handle editing, transform controls, capture flags, and keyboard
-shortcuts.
-
-## Current Scope
-
-This addon intentionally does not include SVG import/export, layer management,
-boolean operations, gradients, text tools, or `ofxBapp` adapters yet. Those can
-be built on top of the generic path model after the core editing behavior feels
-right.

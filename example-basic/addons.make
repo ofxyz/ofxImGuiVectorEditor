@@ -1,2 +1,2 @@
 ofxImGui
-ofxImGuiVectorEditor
+ofxVectorEditor
