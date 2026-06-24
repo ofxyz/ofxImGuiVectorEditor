@@ -10,7 +10,7 @@ void ofApp::setup() {
     gui_.setup(nullptr, false);
 
     auto& cfg = pathEditor_.config();
-    cfg.tool = ImVectorEditor::Tool::Select;
+    cfg.tool = ImVectorEditor::Tool::DirectSelect;
     cfg.showGrid = true;
     cfg.style.gridStep = 25.0f;
     pathEditor_.rulerUnit = "px";
@@ -91,7 +91,8 @@ void ofApp::drawEditorWindow() {
     auto& cfg = pathEditor_.config();
 
     bool pen = (cfg.tool == ImVectorEditor::Tool::Pen);
-    if (ImGui::RadioButton("Select", !pen)) cfg.tool = ImVectorEditor::Tool::Select;
+    if (ImGui::RadioButton("Direct Select", !pen))
+        cfg.tool = ImVectorEditor::Tool::DirectSelect;
     ImGui::SameLine();
     if (ImGui::RadioButton("Pen", pen)) cfg.tool = ImVectorEditor::Tool::Pen;
 

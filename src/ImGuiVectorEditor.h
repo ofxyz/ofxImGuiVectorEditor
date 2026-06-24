@@ -49,7 +49,13 @@ enum class Tool {
 
 };
 
+inline bool isPenFamilyTool(Tool tool) {
+    return tool == Tool::Pen || tool == Tool::PenAdd || tool == Tool::PenRemove;
+}
 
+inline bool isAnchorEditTool(Tool tool) {
+    return tool == Tool::DirectSelect || isPenFamilyTool(tool) || tool == Tool::Pencil;
+}
 
 enum class HitPart {
 
