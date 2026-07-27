@@ -43,4 +43,65 @@ inline int loadSvg(const of::filesystem::path& file, PathDocument& doc) {
     return firstNew;
 }
 
+/// Replace @p doc contents with paths from @p file. Returns first layer index, or -1.
+inline int loadSvgReplace(const of::filesystem::path& file, PathDocument& doc) {
+    doc.layers.clear();
+    doc.activeLayer = -1;
+    return loadSvg(file, doc);
+}
+
+/// Write visible layers as stroked paths. Geometry only — no Z / height.
+inline bool saveSvg(const of::filesystem::path& file, const PathDocument& doc) {
+    ofxSvg svg;
+    ofRectangle bounds;
+    bool haveBounds = false;
+
+    for (const auto& layer : doc.layers) {
+        if (!layer.visible || layer.path.getCommands().empty())
+            continue;
+
+        ofPath p = layer.path;
+        p.setFilled(false);
+        p.setStrokeColor(layer.color);
+        p.setStrokeWidth(layer.strokeWidth > 0.f ? layer.strokeWidth : 1.f);
+        svg.add(p);
+
+        ofRectangle layerBounds;
+        bool any = false;
+        for (const auto& poly : p.getOutline()) {
+            const ofRectangle pb = poly.getBoundingBox();
+            if (!any) {
+                layerBounds = pb;
+                any = true;
+            } else {
+                layerBounds.growToInclude(pb);
+            }
+        }
+        if (!any)
+            continue;
+        if (!haveBounds) {
+            bounds = layerBounds;
+            haveBounds = true;
+        } else {
+            bounds.growToInclude(layerBounds);
+        }
+    }
+
+    if (haveBounds) {
+        const float pad = 2.f;
+        bounds.x -= pad;
+        bounds.y -= pad;
+        bounds.width += pad * 2.f;
+        bounds.height += pad * 2.f;
+        svg.setViewBox(bounds);
+        svg.setBounds(bounds);
+    }
+
+    if (!svg.save(file)) {
+        ofLogError("ImVectorEditor::saveSvg") << "could not save " << file;
+        return false;
+    }
+    return true;
+}
+
 } // namespace ImVectorEditor

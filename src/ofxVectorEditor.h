@@ -115,8 +115,8 @@ private:
     bool renameFocusPending_ = false;
 };
 
-// SVG import lives in ofxVectorEditorSvg.h (header-only, opt-in): include it
-// from your app and add ofxSvg to that project's addons.make. It is kept out
-// of this compiled .cpp so apps that never import SVGs don't need ofxSvg.
+// SVG import/export lives in ofxVectorEditorSvg.h (header-only, opt-in): include
+// it from your app and add ofxSvg to that project's addons.make. It is kept out
+// of this compiled .cpp so apps that never touch SVGs don't need ofxSvg.
 
 } // namespace ImVectorEditor

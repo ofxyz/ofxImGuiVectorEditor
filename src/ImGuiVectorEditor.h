@@ -223,6 +223,12 @@ struct Path {
 
 };
 
+/// Place mirrored bezier handles on @p contour[@p index] from neighbour tangents.
+void smoothAnchor(Contour& contour, int index);
+
+/// Smooth every anchor in @p path (Mirrored handle mode).
+void smoothPath(Path& path);
+
 
 
 // Host-provided transform state. Points are stored in path-local coordinates.
@@ -400,6 +406,10 @@ glm::vec2 cubicPoint(const glm::vec2& p0, const glm::vec2& p1,
 
 /// Squared distance from (x, y) to the nearest point on @p path.
 float distSqToPath(const ofPath& path, float x, float y);
+
+/// True if (x, y) lies inside the filled region of @p path (even-odd over
+/// tessellated outlines). Open / unfilled hairlines return false.
+bool pathContainsPoint(const ofPath& path, float x, float y);
 
 /// Bounding-box test between @p path and the given rect.
 bool pathIntersectsRect(const ofPath& path, float rx0, float ry0, float rx1, float ry1);
@@ -587,6 +597,13 @@ private:
     bool escapeHandledThisFrame_ = false;
 
     ImVec2 dragStartLocal_ = ImVec2(0.0f, 0.0f);
+
+    /// Mouse position in path-local space at press; used so click-select does not
+    /// jump the anchor to the click offset within the hit radius.
+    ImVec2 dragMouseStartLocal_ = ImVec2(0.0f, 0.0f);
+
+    /// Handle offset at press (HandleIn / HandleOut), for delta-based handle drags.
+    ImVec2 dragHandleStartLocal_ = ImVec2(0.0f, 0.0f);
 
     std::vector<std::pair<int, int>> multiSelected_;
 

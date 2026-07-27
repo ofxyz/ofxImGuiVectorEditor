@@ -128,9 +128,17 @@ static float distSqPointCubic(const ImVec2& p, const ImVec2& p0, const ImVec2& p
     return best;
 }
 
-static void autoSmoothHandles(Contour& contour, int index) {
+} // namespace
+
+void smoothAnchor(Contour& contour, int index) {
     const int n = static_cast<int>(contour.anchors.size());
     if (index < 0 || index >= n) return;
+
+    auto add = [](const ImVec2& a, const ImVec2& b) { return ImVec2(a.x + b.x, a.y + b.y); };
+    auto sub = [](const ImVec2& a, const ImVec2& b) { return ImVec2(a.x - b.x, a.y - b.y); };
+    auto mul = [](const ImVec2& a, float s) { return ImVec2(a.x * s, a.y * s); };
+    auto lengthSq = [](const ImVec2& v) { return v.x * v.x + v.y * v.y; };
+    auto length = [&](const ImVec2& v) { return std::sqrt(lengthSq(v)); };
 
     Anchor& a = contour.anchors[index];
     const bool hasPrev = contour.closed || index > 0;
@@ -180,14 +188,25 @@ static void autoSmoothHandles(Contour& contour, int index) {
     a.handleMode = HandleMode::Mirrored;
 }
 
+void smoothPath(Path& path) {
+    for (auto& contour : path.contours) {
+        for (int i = 0; i < static_cast<int>(contour.anchors.size()); ++i)
+            smoothAnchor(contour, i);
+    }
+}
+
+namespace {
+
 static void cycleAnchorHandleMode(Contour& contour, int index) {
     if (index < 0 || index >= static_cast<int>(contour.anchors.size())) return;
+
+    auto mul = [](const ImVec2& a, float s) { return ImVec2(a.x * s, a.y * s); };
 
     Anchor& a = contour.anchors[index];
     switch (a.handleMode) {
     case HandleMode::Corner:
         if (!a.hasHandleIn && !a.hasHandleOut)
-            autoSmoothHandles(contour, index);
+            smoothAnchor(contour, index);
         else {
             if (a.hasHandleOut && !a.hasHandleIn) {
                 a.handleIn = mul(a.handleOut, -1.f);
@@ -554,6 +573,10 @@ Result Editor::Draw(const char* id, Path& path, const Config& config) {
     escapeHandledThisFrame_ = false;
 
     if (config.tool != lastTool_) {
+        // Finish an in-progress pencil stroke onto @p path before wiping state,
+        // otherwise switching tools drops the stroke that was only in pencilPoints_.
+        if (pencilActive_)
+            commitPencilStroke(path, result);
         ResetInteractionState();
         lastTool_ = config.tool;
     }
@@ -1252,6 +1275,22 @@ bool Editor::HandleMouse(Path& path, const Config& config, const ImVec2& canvasO
             dragging_ = false;
             newAnchorDrag_ = false;
         } else if (config.tool == Tool::DirectSelect) {
+            // Select-then-move: first click only selects; a later press on an
+            // already-selected anchor/handle can start a drag. Shift-click only
+            // toggles multi-selection (never drags).
+            const bool hitAnchorSelected =
+                hoveredHit.part == HitPart::Anchor
+                && (isMultiSelected(hoveredHit.contour, hoveredHit.anchor)
+                    || (selectedContour_ == hoveredHit.contour
+                        && selectedAnchor_ == hoveredHit.anchor));
+            const bool hitHandleOnSelectedAnchor =
+                (hoveredHit.part == HitPart::HandleIn
+                 || hoveredHit.part == HitPart::HandleOut)
+                && selectedContour_ == hoveredHit.contour
+                && selectedAnchor_ == hoveredHit.anchor;
+            const bool canDrag = !io.KeyShift
+                                 && (hitAnchorSelected || hitHandleOnSelectedAnchor);
+
             if (hoveredHit.part == HitPart::Anchor) {
                 if (io.KeyShift) {
                     if (isMultiSelected(hoveredHit.contour, hoveredHit.anchor))
@@ -1267,12 +1306,23 @@ bool Editor::HandleMouse(Path& path, const Config& config, const ImVec2& canvasO
             selectedContour_ = hoveredHit.contour;
             selectedAnchor_ = hoveredHit.anchor;
             selectedPart_ = hoveredHit.part;
-            dragging_ = true;
             newAnchorDrag_ = false;
-            if (selectedContour_ >= 0 && selectedAnchor_ >= 0) {
-                if (const Contour* c = contourAt(path, selectedContour_)) {
-                    if (selectedAnchor_ < static_cast<int>(c->anchors.size()))
-                        dragStartLocal_ = c->anchors[static_cast<size_t>(selectedAnchor_)].position;
+            dragging_ = canDrag;
+            if (canDrag) {
+                dragMouseStartLocal_ = mouseLocal;
+                if (selectedContour_ >= 0 && selectedAnchor_ >= 0) {
+                    if (const Contour* c = contourAt(path, selectedContour_)) {
+                        if (selectedAnchor_ < static_cast<int>(c->anchors.size())) {
+                            const Anchor& a = c->anchors[static_cast<size_t>(selectedAnchor_)];
+                            dragStartLocal_ = a.position;
+                            if (selectedPart_ == HitPart::HandleIn)
+                                dragHandleStartLocal_ = a.handleIn;
+                            else if (selectedPart_ == HitPart::HandleOut)
+                                dragHandleStartLocal_ = a.handleOut;
+                            else
+                                dragHandleStartLocal_ = ImVec2(0.0f, 0.0f);
+                        }
+                    }
                 }
             }
         }
@@ -1309,7 +1359,11 @@ bool Editor::HandleMouse(Path& path, const Config& config, const ImVec2& canvasO
         changed = true;
     }
 
-    if (!pencilActive_ && dragging_ && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)
+    // Pen pull-out-handles uses a 0px lock so motion starts immediately; Direct
+    // Select uses ImGui's default drag threshold so a plain click can select
+    // without nudging the point.
+    const float dragLockPx = newAnchorDrag_ ? 0.0f : -1.0f;
+    if (!pencilActive_ && dragging_ && ImGui::IsMouseDragging(ImGuiMouseButton_Left, dragLockPx)
         && selectedContour_ >= 0 && selectedAnchor_ >= 0) {
         if (Contour* c = contourAt(path, selectedContour_)) {
             if (selectedAnchor_ < static_cast<int>(c->anchors.size())) {
@@ -1343,12 +1397,10 @@ bool Editor::HandleMouse(Path& path, const Config& config, const ImVec2& canvasO
                             }
                         }
                     } else {
-                        ImVec2 pos = mouseLocal;
-                        if (shift) {
-                            ImVec2 delta = sub(mouseLocal, dragStartLocal_);
+                        ImVec2 delta = sub(mouseLocal, dragMouseStartLocal_);
+                        if (shift)
                             delta = constrainAxisLock(delta);
-                            pos = add(dragStartLocal_, delta);
-                        }
+                        const ImVec2 pos = add(dragStartLocal_, delta);
                         const ImVec2 prevPos = anchor.position;
                         anchor.position = maybeSnapToGrid(config, pos);
                         // Move every marquee-selected anchor by the primary
@@ -1373,7 +1425,8 @@ bool Editor::HandleMouse(Path& path, const Config& config, const ImVec2& canvasO
                         changed = true;
                     }
                 } else if (selectedPart_ == HitPart::HandleIn) {
-                    ImVec2 handle = sub(mouseLocal, anchor.position);
+                    ImVec2 handle = add(dragHandleStartLocal_,
+                                        sub(mouseLocal, dragMouseStartLocal_));
                     handle = applyShiftConstraint(handle, shift, true);
                     anchor.handleIn = handle;
                     anchor.hasHandleIn = true;
@@ -1385,7 +1438,8 @@ bool Editor::HandleMouse(Path& path, const Config& config, const ImVec2& canvasO
                     }
                     changed = true;
                 } else if (selectedPart_ == HitPart::HandleOut) {
-                    ImVec2 handle = sub(mouseLocal, anchor.position);
+                    ImVec2 handle = add(dragHandleStartLocal_,
+                                        sub(mouseLocal, dragMouseStartLocal_));
                     handle = applyShiftConstraint(handle, shift, true);
                     anchor.handleOut = handle;
                     anchor.hasHandleOut = true;
@@ -1504,6 +1558,18 @@ float distSqToPath(const ofPath& path, float x, float y) {
     return best;
 }
 
+bool pathContainsPoint(const ofPath& path, float x, float y) {
+    // Even-odd over tessellated outlines so holes punch through correctly.
+    // getOutline() forces tessellation; empty/open hairlines return false.
+    const auto& outlines = path.getOutline();
+    int insideCount = 0;
+    for (const auto& pl : outlines) {
+        if (pl.size() < 3) continue;
+        if (pl.inside(x, y)) ++insideCount;
+    }
+    return (insideCount % 2) == 1;
+}
+
 bool pathIntersectsRect(const ofPath& path, float rx0, float ry0, float rx1, float ry1) {
     float minX, minY, maxX, maxY;
     ofPathBounds(path, minX, minY, maxX, maxY);
@@ -1580,10 +1646,33 @@ void appendArcAsCubics(Contour& contour, glm::vec2 center, float rx, float ry,
     }
 }
 
+/// Closed ofPath contours often keep a wrap-around duplicate of the start as
+/// the last vertex (ellipse / SVG / close-after-bezierTo). The editor model
+/// wants unique anchors + a closed flag — fold the duplicate into the start
+/// so DrawControls shows one marker, not two stacked triangles.
+void foldClosedWrapDup(Contour& c) {
+    if (!c.closed || c.anchors.size() < 2) return;
+    const Anchor& last = c.anchors.back();
+    Anchor& first = c.anchors.front();
+    const float dx = last.position.x - first.position.x;
+    const float dy = last.position.y - first.position.y;
+    if (dx * dx + dy * dy >= 1e-6f) return; // ~1e-3 mm
+
+    // Closing segment's in-handle lived on the duplicate; move it onto start.
+    if (last.hasHandleIn) {
+        first.handleIn = last.handleIn;
+        first.hasHandleIn = true;
+    }
+    c.anchors.pop_back();
+    if (c.startAnchor >= static_cast<int>(c.anchors.size()))
+        c.startAnchor = 0;
+}
+
 void appendCommandsToPath(const ofPath& src, Path& out) {
     Contour current;
     auto flushContour = [&] {
         if (!current.empty()) {
+            foldClosedWrapDup(current);
             out.contours.push_back(current);
             current.clear();
         }
